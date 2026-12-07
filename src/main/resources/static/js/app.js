@@ -11,7 +11,6 @@
     return n;
   };
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const SESSION_EXPIRED = 'Your session may have expired. Reload the page and sign in again.';
 
   const SUGGESTIONS = [
     'When may personal information be transferred outside South Africa?',
@@ -24,27 +23,21 @@
   let current = null;
   let pendingSection = null;
   const cache = {};
-  const sectionText = new Map(); // section number -> full text, rendered only when a section is opened
 
   /* ---------- API ---------- */
 
   async function api(path, options) {
     const res = await fetch(path, options);
-    // A signed-out request is redirected to the login page, which is HTML, not JSON.
-    if (res.redirected && new URL(res.url).pathname === '/login') {
-      const err = new Error(SESSION_EXPIRED);
-      err.status = 401;
-      throw err;
-    }
     let body = null;
     try { body = await res.json(); } catch (e) { /* not JSON */ }
     if (!res.ok) {
-      const err = new Error((body && body.detail) ||
-        (res.status === 401 || res.status === 403 ? SESSION_EXPIRED : 'Request failed (' + res.status + ')'));
+      const err = new Error((body && body.detail) || 'Request failed (' + res.status + ')');
       err.status = res.status;
       throw err;
     }
-    if (body === null) throw new Error(SESSION_EXPIRED);
+    if (body === null) {
+      throw new Error('Your session may have expired. Reload the page and sign in again.');
+    }
     return body;
   }
 
@@ -65,17 +58,17 @@
       box.innerHTML = '<p class="empty">No Acts are loaded yet. An administrator can add one with the ingest endpoint.</p>';
       return;
     }
-    // Links, not buttons: headings are allowed inside <a>, it works without JavaScript listeners,
-    // and each Act can be opened in a new tab or bookmarked.
     box.innerHTML = acts.map(a => `
-      <a class="act" href="#${encodeURIComponent(a.act)}">
-        <span class="act-spine" aria-hidden="true">${esc(a.act)}</span>
+      <button type="button" class="act" data-act="${esc(a.act)}">
+        <span class="act-spine">${esc(a.act)}</span>
         <span class="act-body">
           <h3>${esc(a.name)}</h3>
           <p>${esc(a.summary)}</p>
           <span class="act-facts">${esc(a.sections)} sections &middot; ${esc(a.versionLabel)}</span>
         </span>
-      </a>`).join('');
+      </button>`).join('');
+    box.querySelectorAll('.act').forEach(b =>
+      b.addEventListener('click', () => { location.hash = encodeURIComponent(b.dataset.act); }));
   }
 
   /* ---------- routing ---------- */
@@ -96,13 +89,7 @@
   async function showAct(key) {
     $('home').hidden = true;
     $('act-view').hidden = false;
-    if (current && current.act === key.toUpperCase()) {
-      if (pendingSection) { const sec = pendingSection; pendingSection = null; focusSection(sec); }
-      return;
-    }
-    $('act-title').textContent = 'Loading…';
-    $('act-summary').textContent = '';
-    $('act-meta').textContent = '';
+    $('act-title').textContent = 'Loading\u2026';
     $('sections').innerHTML = '';
     try {
       if (!cache[key]) cache[key] = await api('/api/acts/' + encodeURIComponent(key));
@@ -116,7 +103,6 @@
         window.scrollTo(0, 0);
       }
     } catch (e) {
-      current = null;
       $('act-title').textContent = 'This Act could not be opened';
       $('act-summary').textContent = e.status === 404
         ? 'It is not loaded. Go back to the list of Acts.'
@@ -128,26 +114,17 @@
 
   /* ---------- reading view ---------- */
 
-  function fillText(d) {
-    const box = d.querySelector('.section-text');
-    if (box && !box.dataset.filled) {
-      box.textContent = sectionText.get(d.dataset.section) || '';
-      box.dataset.filled = '1';
-    }
-  }
-
   function renderAct(data) {
     document.title = data.name + ' | Comply ZA';
     $('act-abbr').textContent = data.act;
     $('act-title').textContent = data.name;
     $('act-summary').textContent = data.summary;
-    $('act-meta').textContent = data.sectionCount + ' sections · ' + data.versionLabel;
+    $('act-meta').textContent = data.sectionCount + ' sections \u00b7 ' + data.versionLabel;
     $('section-search').value = '';
 
     const list = $('sections');
+    list.innerHTML = '';
     list.classList.remove('filtering');
-    sectionText.clear();
-    const frag = document.createDocumentFragment(); // one DOM insert instead of hundreds
     let lastChapter = null;
 
     data.sections.forEach(s => {
@@ -155,25 +132,22 @@
       if (chapter !== lastChapter) {
         lastChapter = chapter;
         if (chapter) {
-          const title = s.chapterTitle ? ' – ' + s.chapterTitle : '';
-          frag.appendChild(el('h3', 'chapter', 'Chapter ' + chapter + title));
+          const title = s.chapterTitle ? ' \u2013 ' + s.chapterTitle : '';
+          list.appendChild(el('h3', 'chapter', 'Chapter ' + chapter + title));
         }
       }
-      sectionText.set(s.section, s.text);
       const d = document.createElement('details');
       d.className = 'section';
       d.id = 'sec-' + s.section;
-      d.dataset.section = s.section;
       d.dataset.search = (s.section + ' ' + s.heading + ' ' + s.text).toLowerCase();
 
       const sum = document.createElement('summary');
       sum.appendChild(el('span', 'sec-num', s.section));
       sum.appendChild(el('span', 'sec-title', s.heading || ('Section ' + s.section)));
       d.appendChild(sum);
-      d.appendChild(el('div', 'section-text')); // text added on first open
-      frag.appendChild(d);
+      d.appendChild(el('div', 'section-text', s.text));
+      list.appendChild(d);
     });
-    list.replaceChildren(frag);
     applyFilter();
   }
 
@@ -195,12 +169,6 @@
     $('no-match').hidden = shown !== 0;
   }
 
-  let filterTimer = 0;
-  function scheduleFilter() {
-    clearTimeout(filterTimer);
-    filterTimer = setTimeout(applyFilter, 120); // wait for a pause in typing
-  }
-
   function focusSection(sec) {
     const d = $('sec-' + sec);
     if (!d) return;
@@ -209,7 +177,6 @@
       applyFilter();
     }
     d.open = true;
-    fillText(d);
     d.scrollIntoView({behavior: reduceMotion ? 'auto' : 'smooth', block: 'start'});
     d.classList.remove('flash');
     void d.offsetWidth;
@@ -237,7 +204,7 @@
     if (open) {
       if (!greeted) {
         greeted = true;
-        addBot(textNode('Ask a question about any Act on this site. Each answer is checked against the Act’s own words, and every quote links to its section.'));
+        addBot(textNode('Ask a question about any Act on this site. Each answer is checked against the Act\u2019s own words, and every quote links to its section.'));
       }
       $('chat-input').focus();
     }
@@ -270,15 +237,15 @@
   function addTyping() {
     const t = el('span', 'typing');
     t.innerHTML = '<i></i><i></i><i></i>';
-    t.setAttribute('role', 'status');
     t.setAttribute('aria-label', 'The assistant is working on an answer');
     return addBot(t);
   }
 
   function renderAnswer(r) {
     const wrap = el('div');
-    const level = String(r.confidence || '').toLowerCase();
-    wrap.appendChild(el('span', 'badge ' + level, level.replaceAll('_', ' ')));
+    const badge = el('span', 'badge ' + String(r.confidence).toLowerCase(),
+      String(r.confidence).replace('_', ' ').toLowerCase());
+    wrap.appendChild(badge);
     wrap.appendChild(el('p', 'answer-text', r.answer));
 
     const bySection = new Map();
@@ -307,7 +274,8 @@
     if (r.rejectedCitations) {
       wrap.appendChild(el('p', 'note', r.rejectedCitations + ' citation(s) were removed because the quote did not match the source text.'));
     }
-    if (Object.keys(r.redactions || {}).length) {
+    const redactions = Object.entries(r.redactions || {});
+    if (redactions.length) {
       wrap.appendChild(el('p', 'note', 'Personal information was removed from your question before it was processed.'));
     }
     return wrap;
@@ -318,7 +286,6 @@
     if (!text || busy) return;
     busy = true;
     $('chat-send').disabled = true;
-    $('chips').hidden = true;
     addUser(text);
     $('chat-input').value = '';
     const typing = addTyping();
@@ -342,12 +309,29 @@
 
   function renderChips() {
     const box = $('chips');
+    const sel = el('select', 'chip-select');
+    sel.id = 'suggestions';
+    sel.setAttribute('aria-label', 'Suggested questions');
+
+    const first = el('option', null, 'Suggested questions\u2026');
+    first.value = '';
+    sel.appendChild(first);
+
     SUGGESTIONS.forEach(s => {
-      const b = el('button', 'chip', s);
-      b.type = 'button';
-      b.addEventListener('click', () => ask(s));
-      box.appendChild(b);
+      const o = el('option', null, s);
+      o.value = s;
+      sel.appendChild(o);
     });
+
+    sel.addEventListener('change', () => {
+      if (!sel.value) return;
+      const input = $('chat-input');
+      input.value = sel.value;
+      sel.selectedIndex = 0;   // reset so the same question can be picked again
+      input.focus();
+    });
+
+    box.appendChild(sel);
   }
 
   /* ---------- wiring ---------- */
@@ -356,21 +340,12 @@
   $('chat-close').addEventListener('click', () => { setChat(false); $('chat-toggle').focus(); });
   $('chat-form').addEventListener('submit', e => { e.preventDefault(); ask($('chat-input').value); });
   $('chat-input').addEventListener('keydown', e => {
-    // isComposing: don't send while an input method (e.g. accented characters) is mid-word
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask($('chat-input').value); }
-  });
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !$('chat').hidden) { setChat(false); $('chat-toggle').focus(); }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask($('chat-input').value); }
   });
 
-  // 'toggle' doesn't bubble, so listen in the capture phase: one listener for every section.
-  $('sections').addEventListener('toggle', e => {
-    if (e.target.matches('details.section') && e.target.open) fillText(e.target);
-  }, true);
-
-  $('section-search').addEventListener('input', scheduleFilter);
+  $('section-search').addEventListener('input', applyFilter);
   $('expand-all').addEventListener('click', () => {
-    $('sections').querySelectorAll('details.section:not([hidden])').forEach(d => { d.open = true; fillText(d); });
+    $('sections').querySelectorAll('details.section:not([hidden])').forEach(d => { d.open = true; });
   });
   $('collapse-all').addEventListener('click', () => {
     $('sections').querySelectorAll('details.section').forEach(d => { d.open = false; });

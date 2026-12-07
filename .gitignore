@@ -8,11 +8,3 @@ target/
 q.json
 
 *.bak
-
-# Scratch files from testing APIs by hand (one can hold an API key in a URL or error)
-e.json
-g.json
-models.json
-# Old copies and archives
-Dockerfile.bak
-*.zip

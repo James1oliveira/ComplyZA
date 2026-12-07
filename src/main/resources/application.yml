@@ -58,16 +58,10 @@ spring:
         options:
           model: ${CHAT_MODEL:llama3.2}
           temperature: 0.0
-          # Keep 8192: the six longest POPIA chunks plus instructions need about 6,000 tokens.
-          # A smaller window saves memory but Ollama would silently cut off the start of the prompt.
-          num-ctx: 8192
-          # Ollama unloads a model after 5 idle minutes; reloading it from disk makes the next question
-          # slow. Keep it in memory for 30 minutes instead. Set OLLAMA_KEEP_ALIVE=5m to free RAM sooner.
-          keep-alive: ${OLLAMA_KEEP_ALIVE:30m}
+          num-ctx: 8192             # default context is too small for 6 sources
       embedding:
         options:
           model: ${EMBEDDING_MODEL:nomic-embed-text}
-          keep-alive: ${OLLAMA_KEEP_ALIVE:30m}
     vectorstore:
       pgvector:
         initialize-schema: false  # Flyway owns the schema (see db/migration)

@@ -20,6 +20,9 @@ public class ComplianceQaService {
 
     private static final Logger log = LoggerFactory.getLogger(ComplianceQaService.class);
 
+    // Waits (ms) before retry 2, 3 and 4 when the model is overloaded or rate limited.
+    private static final long[] RETRY_DELAYS_MS = {3_000, 8_000, 20_000};
+
     static final String SYSTEM_PROMPT = """
             You are Comply ZA, an assistant that explains South African regulatory text
             (for example POPIA and the Financial Intelligence Centre Act) to compliance analysts.
@@ -27,7 +30,16 @@ public class ComplianceQaService {
             Rules:
             - Answer ONLY from the numbered sources provided. Never use outside knowledge of the law.
             - Support every statement with a citation. A citation has the sourceId exactly as shown
-              (for example "S2") and a quote copied word-for-word from that source, 8 to 40 words long.
+              (for example "S2") and a quote copied word-for-word from that source.
+            - Quotes must be SHORT: one clause or one list item, 6 to 25 words. Several short quotes are
+              better than one long quote.
+            - Copy the quote exactly as written. Never paraphrase, reorder, add or drop words inside a quote.
+              Do not join text from different places into one quote.
+            - Start each quote at the first word of the provision itself. Leave out list markers and numbers
+              such as (a), (i), (1) or "72." and do not turn a marker into a word.
+            - Cite a source only when its text directly supports the statement. Do not cite a source just
+              because it was provided; leave it out if it is about a different topic.
+            - When a section lists several conditions or cases, give each one its own short quote.
             - Mention the act and section number in the answer text, e.g. "Section 72 of POPIA ...".
             - If the sources do not answer the question, say so plainly and set confidence to
               INSUFFICIENT_SOURCES. Use LOW if they only partly answer it.
@@ -71,11 +83,7 @@ public class ComplianceQaService {
             response = build(question, NO_SOURCES_ANSWER, Confidence.INSUFFICIENT_SOURCES,
                     List.of(), 0, byId, redaction);
         } else {
-            LlmAnswer llm = chatClient.prompt()
-                    .system(SYSTEM_PROMPT)
-                    .user(userMessage(question, byId))
-                    .call()
-                    .entity(LlmAnswer.class);
+            LlmAnswer llm = callModel(question, byId);
 
             CitationVerifier.Outcome outcome = verifier.verify(llm == null ? null : llm.citations(), byId);
             if (outcome.rejected() > 0) {
@@ -103,6 +111,62 @@ public class ComplianceQaService {
 
         audit.record(username, question, retrieved, response);
         return response;
+    }
+
+    /** Calls the model, retrying with a growing delay when Gemini is overloaded or rate limited. */
+    private LlmAnswer callModel(String question, Map<String, RetrievedSection> byId) {
+        String userMessage = userMessage(question, byId);
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return chatClient.prompt()
+                        .system(SYSTEM_PROMPT)
+                        .user(userMessage)
+                        .call()
+                        .entity(LlmAnswer.class);
+            } catch (RuntimeException e) {
+                if (!isTransient(e) || attempt >= RETRY_DELAYS_MS.length) {
+                    throw e;
+                }
+                long delay = RETRY_DELAYS_MS[attempt];
+                log.warn("Model temporarily unavailable (attempt {}/{}), retrying in {}s: {}",
+                        attempt + 1, RETRY_DELAYS_MS.length + 1, delay / 1000, rootMessage(e));
+                sleep(delay);
+            }
+        }
+    }
+
+    private static boolean isTransient(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+        String m = String.valueOf(t.getMessage()).toLowerCase();
+        if (m.contains("per day")) {
+            return false;   // daily quota: retrying only burns requests
+        }
+        if (m.contains("503") || m.contains("429") || m.contains("high demand")
+                || m.contains("unavailable") || m.contains("overloaded")) {
+            return true;
+        }
+        if (t.getCause() == t) {
+            break;
+        }
+    }
+    return false;
+}
+
+    private static String rootMessage(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null && t.getCause() != t) {
+            t = t.getCause();
+        }
+        return String.valueOf(t.getMessage());
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting to retry", ie);
+        }
     }
 
     static String userMessage(String question, Map<String, RetrievedSection> sources) {
