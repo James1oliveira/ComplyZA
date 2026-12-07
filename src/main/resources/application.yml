@@ -58,10 +58,16 @@ spring:
         options:
           model: ${CHAT_MODEL:llama3.2}
           temperature: 0.0
-          num-ctx: 8192             # default context is too small for 6 sources
+          # Keep 8192: the six longest POPIA chunks plus instructions need about 6,000 tokens.
+          # A smaller window saves memory but Ollama would silently cut off the start of the prompt.
+          num-ctx: 8192
+          # Ollama unloads a model after 5 idle minutes; reloading it from disk makes the next question
+          # slow. Keep it in memory for 30 minutes instead. Set OLLAMA_KEEP_ALIVE=5m to free RAM sooner.
+          keep-alive: ${OLLAMA_KEEP_ALIVE:30m}
       embedding:
         options:
           model: ${EMBEDDING_MODEL:nomic-embed-text}
+          keep-alive: ${OLLAMA_KEEP_ALIVE:30m}
     vectorstore:
       pgvector:
         initialize-schema: false  # Flyway owns the schema (see db/migration)
@@ -154,5 +160,38 @@ spring:
         options:
           model: ${GROQ_CHAT_MODEL:openai/gpt-oss-120b}
           temperature: 0.0
+          # Groq's free tier allows 8,000 tokens per minute for gpt-oss-120b, and its hidden "thinking"
+          # uses tokens too. Low effort keeps each question well inside that, and answers come faster.
+          reasoning-effort: ${GROQ_REASONING_EFFORT:low}
 app:
   chat-model-label: groq/${GROQ_CHAT_MODEL:openai/gpt-oss-120b}
+  retrieval:
+    # Send the 4 best sections instead of 6: about a third fewer tokens per question,
+    # so a question fits comfortably in Groq's 8,000 tokens-per-minute limit.
+    final-top-k: 4
+---
+# Embeddings from Jina AI (free key at https://jina.ai/embeddings), through its OpenAI-compatible API.
+# Use with "groq" for answers, with no Google services at all:  SPRING_PROFILES_ACTIVE=prod,groq,jina
+# After switching embedding models, reload each Act with force=true: vectors from different models
+# can't be compared.
+spring:
+  config:
+    activate:
+      on-profile: jina
+  ai:
+    model:
+      embedding: openai
+      embedding.text: none
+    openai:
+      embedding:
+        base-url: https://api.jina.ai          # Spring AI adds /v1/embeddings
+        api-key: ${JINA_API_KEY}
+        options:
+          model: ${JINA_EMBEDDING_MODEL:jina-embeddings-v3}
+          dimensions: 768                      # must match vector(768) in V1__init.sql
+app:
+  ingest:
+    # Jina's free key allows 100,000 tokens per minute. 32 chunks are roughly 20,000 tokens,
+    # so 32 chunks every 15 seconds stays well under it. POPIA loads in about a minute.
+    batch-size: 32
+    pause-seconds: 15

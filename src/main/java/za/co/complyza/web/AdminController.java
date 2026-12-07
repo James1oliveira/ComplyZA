@@ -34,9 +34,10 @@ public class AdminController {
     public IngestionService.IngestResult ingest(@RequestParam("file") MultipartFile file,
                                                 @RequestParam("act") String act,
                                                 @RequestParam("versionLabel") String versionLabel,
-                                                @RequestParam(value = "sourceUrl", required = false) String sourceUrl)
+                                                @RequestParam(value = "sourceUrl", required = false) String sourceUrl,
+                                                @RequestParam(value = "force", defaultValue = "false") boolean force)
             throws IOException {
-        return ingestion.ingest(file.getBytes(), file.getOriginalFilename(), act, versionLabel, sourceUrl);
+        return ingestion.ingest(file.getBytes(), file.getOriginalFilename(), act, versionLabel, sourceUrl, force);
     }
 
     @GetMapping("/documents")

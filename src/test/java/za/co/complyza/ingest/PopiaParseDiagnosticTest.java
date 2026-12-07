@@ -14,11 +14,17 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/** Diagnostic only: shows how many sections the parser finds in data/popia.pdf and where it stops. */
+/**
+ * Diagnostic only: shows how many sections the parser finds in data/popia.pdf and where it stops.
+ * Reading the whole PDF slows every build, so it is skipped unless asked for:
+ * <pre>mvn test -Dtest=PopiaParseDiagnosticTest -Dpopia.diagnostic=true</pre>
+ */
 class PopiaParseDiagnosticTest {
 
     @Test
     void printWhatTheParserSees() throws Exception {
+        assumeTrue(Boolean.getBoolean("popia.diagnostic"),
+                "Skipped: run with -Dpopia.diagnostic=true to print the parser diagnostic");
         Path pdf = Path.of("data", "popia.pdf");
         assumeTrue(Files.exists(pdf), "data/popia.pdf not found");
 

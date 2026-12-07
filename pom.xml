@@ -20,6 +20,14 @@
     <properties>
         <java.version>21</java.version>
         <spring-ai.version>1.1.8</spring-ai.version>
+        <!--
+          JVM settings for `mvn spring-boot:run` on an 8 GB laptop (Render uses the Dockerfile's JAVA_OPTS instead):
+          - Xmx640m: cap Java's memory so Ollama keeps enough RAM for the model
+          - SerialGC: the lightest garbage collector, ideal for one user
+          - TieredStopAtLevel=1: much less CPU spent compiling during startup, so it starts faster
+          Override for one run with: mvn spring-boot:run -Dlocal.jvm.args="-Xmx1g"
+        -->
+        <local.jvm.args>-Xmx640m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k</local.jvm.args>
     </properties>
 
     <dependencyManagement>
@@ -144,6 +152,9 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <jvmArguments>${local.jvm.args}</jvmArguments>
+                </configuration>
             </plugin>
             <!-- *IT tests (Testcontainers + LLM evaluation) run in `mvn verify` -->
             <plugin>

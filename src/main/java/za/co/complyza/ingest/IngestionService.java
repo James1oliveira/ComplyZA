@@ -6,6 +6,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.pdf.PagePdfDocumentReader;
 import org.springframework.ai.reader.pdf.config.PdfDocumentReaderConfig;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -31,18 +32,28 @@ public class IngestionService {
 
     private static final Logger log = LoggerFactory.getLogger(IngestionService.class);
 
-    // Gemini free tier allows 100 embed requests per minute.
-    private static final int BATCH_SIZE = 60;
-    private static final long PAUSE_MS = 62_000;
     private static final int MAX_RETRIES = 4;
+    /** Wait after a "429 rate limited" reply before trying again: the per-minute quota has reset by then. */
+    private static final long RATE_LIMIT_WAIT_MS = 62_000;
 
     private final VectorStore vectorStore;
     private final JdbcTemplate jdbc;
     private final LegalSectionParser parser = new LegalSectionParser();
+    private final int batchSize;
+    private final long pauseMs;
 
-    public IngestionService(VectorStore vectorStore, JdbcTemplate jdbc) {
+    /**
+     * Batching comes from app.ingest.* so it only applies where it is needed.
+     * Local Ollama has no rate limit: by default everything is embedded in one go, with no pauses.
+     * The "gemini" profile sets small batches with pauses to stay under the free tier's 100 requests/minute.
+     */
+    public IngestionService(VectorStore vectorStore, JdbcTemplate jdbc,
+                            @Value("${app.ingest.batch-size:0}") int batchSize,
+                            @Value("${app.ingest.pause-seconds:0}") int pauseSeconds) {
         this.vectorStore = vectorStore;
         this.jdbc = jdbc;
+        this.batchSize = batchSize;
+        this.pauseMs = pauseSeconds * 1000L;
     }
 
     public record IngestResult(String status, String act, String versionLabel, int chunks, int sections,
@@ -50,17 +61,29 @@ public class IngestionService {
     }
 
     public IngestResult ingest(byte[] content, String filename, String act, String versionLabel, String sourceUrl) {
+        return ingest(content, filename, act, versionLabel, sourceUrl, false);
+    }
+
+    /**
+     * @param force re-embed even if this exact file was loaded before. Needed after switching to a different
+     *              embedding model: vectors from two models can't be compared, so the Act must be embedded again.
+     */
+    public IngestResult ingest(byte[] content, String filename, String act, String versionLabel, String sourceUrl,
+                               boolean force) {
         if (content == null || content.length == 0) {
             throw new IllegalArgumentException("Empty file");
         }
         String actKey = act.trim().toUpperCase();
         String hash = sha256(content);
 
-        Integer existing = jdbc.queryForObject(
-                "SELECT count(*) FROM source_document WHERE content_hash = ?", Integer.class, hash);
-        if (existing != null && existing > 0) {
-            return new IngestResult("SKIPPED", actKey, versionLabel, 0, 0, null,
-                    "This exact file was already ingested.");
+        if (!force) {
+            Integer existing = jdbc.queryForObject(
+                    "SELECT count(*) FROM source_document WHERE content_hash = ?", Integer.class, hash);
+            if (existing != null && existing > 0) {
+                return new IngestResult("SKIPPED", actKey, versionLabel, 0, 0, null,
+                        "This exact file was already ingested. Add force=true to load it again "
+                                + "(for example after changing the embedding model).");
+            }
         }
 
         String text = extractText(content, filename);
@@ -82,6 +105,9 @@ public class IngestionService {
                 WHERE metadata ->> 'act' = ? AND metadata ->> 'ingestionId' <> ?
                 """, actKey, ingestionId);
 
+        // A forced reload of the same file replaces its record (content_hash is unique).
+        // Done only now, after the new embeddings are safely stored.
+        jdbc.update("DELETE FROM source_document WHERE content_hash = ?", hash);
         jdbc.update("""
                 INSERT INTO source_document (act, version_label, content_hash, source_url, ingestion_id, chunk_count)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -96,12 +122,13 @@ public class IngestionService {
 
     private void addInBatches(List<Document> docs) {
         int total = docs.size();
-        for (int i = 0; i < total; i += BATCH_SIZE) {
-            List<Document> batch = docs.subList(i, Math.min(i + BATCH_SIZE, total));
+        int size = batchSize > 0 ? batchSize : total;   // 0 = no batching (local Ollama)
+        for (int i = 0; i < total; i += size) {
+            List<Document> batch = docs.subList(i, Math.min(i + size, total));
             addWithRetry(batch);
-            log.info("Embedded {}/{} chunks", Math.min(i + BATCH_SIZE, total), total);
-            if (i + BATCH_SIZE < total) {
-                sleep(PAUSE_MS);
+            log.info("Embedded {}/{} chunks", Math.min(i + size, total), total);
+            if (i + size < total && pauseMs > 0) {
+                sleep(pauseMs);
             }
         }
     }
@@ -112,15 +139,27 @@ public class IngestionService {
                 vectorStore.add(batch);
                 return;
             } catch (RuntimeException e) {
-                String msg = String.valueOf(e.getMessage());
-                boolean quota = msg.contains("429") || msg.toLowerCase().contains("quota");
-                if (!quota || attempt >= MAX_RETRIES) {
+                if (!isRateLimited(e) || attempt >= MAX_RETRIES) {
                     throw e;
                 }
-                log.warn("Rate limited (attempt {}/{}), waiting {}s", attempt, MAX_RETRIES, PAUSE_MS / 1000);
-                sleep(PAUSE_MS);
+                log.warn("Rate limited (attempt {}/{}), waiting {}s", attempt, MAX_RETRIES, RATE_LIMIT_WAIT_MS / 1000);
+                sleep(RATE_LIMIT_WAIT_MS);
             }
         }
+    }
+
+    /** Checks the whole cause chain: Spring AI often wraps the provider's "429" error in another exception. */
+    private static boolean isRateLimited(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            String m = String.valueOf(t.getMessage()).toLowerCase();
+            if (m.contains("429") || m.contains("quota") || m.contains("resource_exhausted")) {
+                return true;
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        return false;
     }
 
     private static void sleep(long ms) {
