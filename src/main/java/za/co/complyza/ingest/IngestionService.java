@@ -24,31 +24,36 @@ import java.util.stream.Collectors;
 
 /**
  * Loads an Act (PDF or plain text) into the vector store:
- * hash -> skip if already loaded -> extract text -> split by section -> embed -> replace older version.
+ * hash -> skip if already loaded -> extract text -> split by section -> embed in
+ * rate-limited batches -> replace older version.
  */
 @Service
 public class IngestionService {
 
     private static final Logger log = LoggerFactory.getLogger(IngestionService.class);
 
+    private static final int MAX_RETRIES = 4;
+    /** Wait after a "429 rate limited" reply before trying again: the per-minute quota has reset by then. */
+    private static final long RATE_LIMIT_WAIT_MS = 62_000;
+
     private final VectorStore vectorStore;
     private final JdbcTemplate jdbc;
     private final LegalSectionParser parser = new LegalSectionParser();
     private final int batchSize;
-    private final long batchPauseMillis;
+    private final long pauseMs;
 
     /**
-     * @param batchSize         chunks embedded per call; 0 = all at once (fine for local Ollama)
-     * @param batchPauseSeconds pause between batches, to stay under hosted rate limits
-     *                          (Gemini free tier: 100 embedding requests per minute)
+     * Batching comes from app.ingest.* so it only applies where it is needed.
+     * Local Ollama has no rate limit: by default everything is embedded in one go, with no pauses.
+     * The "gemini" profile sets small batches with pauses to stay under the free tier's 100 requests/minute.
      */
     public IngestionService(VectorStore vectorStore, JdbcTemplate jdbc,
                             @Value("${app.ingest.batch-size:0}") int batchSize,
-                            @Value("${app.ingest.batch-pause-seconds:0}") int batchPauseSeconds) {
+                            @Value("${app.ingest.pause-seconds:0}") int pauseSeconds) {
         this.vectorStore = vectorStore;
         this.jdbc = jdbc;
         this.batchSize = batchSize;
-        this.batchPauseMillis = batchPauseSeconds * 1000L;
+        this.pauseMs = pauseSeconds * 1000L;
     }
 
     public record IngestResult(String status, String act, String versionLabel, int chunks, int sections,
@@ -80,8 +85,8 @@ public class IngestionService {
                 .map(c -> new Document(c.text(), metadata(c, versionLabel, sourceUrl, ingestionId)))
                 .toList();
 
-        // Embed and store the new version first; only then remove the old one,
-        // so a failed embedding call never leaves the Act missing.
+        // Embed and store the new version first, in batches under the rate limit;
+        // only then remove the old one, so a failed embedding call never leaves the Act missing.
         addInBatches(docs);
         int removed = jdbc.update("""
                 DELETE FROM vector_store
@@ -100,59 +105,54 @@ public class IngestionService {
                 removed > 0 ? "Replaced " + removed + " chunks from a previous version." : "New Act loaded.");
     }
 
-    /** Embeds and stores the chunks, in batches with pauses when a hosted API's rate limit requires it. */
     private void addInBatches(List<Document> docs) {
-        if (batchSize <= 0 || docs.size() <= batchSize) {
-            addWithRateLimitRetry(docs);
-            return;
-        }
-        for (int from = 0; from < docs.size(); from += batchSize) {
-            if (from > 0) {
-                pause(batchPauseMillis);
+        int total = docs.size();
+        int size = batchSize > 0 ? batchSize : total;   // 0 = no batching (local Ollama)
+        for (int i = 0; i < total; i += size) {
+            List<Document> batch = docs.subList(i, Math.min(i + size, total));
+            addWithRetry(batch);
+            log.info("Embedded {}/{} chunks", Math.min(i + size, total), total);
+            if (i + size < total && pauseMs > 0) {
+                sleep(pauseMs);
             }
-            List<Document> batch = docs.subList(from, Math.min(from + batchSize, docs.size()));
-            log.info("Embedding chunks {}-{} of {}", from + 1, from + batch.size(), docs.size());
-            addWithRateLimitRetry(batch);
         }
     }
 
-    /** If the API still says "too many requests" (HTTP 429), wait a minute for the quota to reset and try again. */
-    private void addWithRateLimitRetry(List<Document> batch) {
-        int attempts = 0;
-        while (true) {
+    private void addWithRetry(List<Document> batch) {
+        for (int attempt = 1; ; attempt++) {
             try {
                 vectorStore.add(batch);
                 return;
             } catch (RuntimeException e) {
-                attempts++;
-                if (attempts >= 4 || !isRateLimited(e)) {
+                if (!isRateLimited(e) || attempt >= MAX_RETRIES) {
                     throw e;
                 }
-                log.warn("Embedding rate limit reached; waiting 60s before retrying (attempt {} of 3)", attempts);
-                pause(60_000);
+                log.warn("Rate limited (attempt {}/{}), waiting {}s", attempt, MAX_RETRIES, RATE_LIMIT_WAIT_MS / 1000);
+                sleep(RATE_LIMIT_WAIT_MS);
             }
         }
     }
 
-    static boolean isRateLimited(Throwable e) {
+    /** Checks the whole cause chain: Spring AI often wraps the provider's "429" error in another exception. */
+    private static boolean isRateLimited(Throwable e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
-            String msg = t.getMessage();
-            if (msg != null && (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED"))) {
+            String m = String.valueOf(t.getMessage()).toLowerCase();
+            if (m.contains("429") || m.contains("quota") || m.contains("resource_exhausted")) {
                 return true;
+            }
+            if (t.getCause() == t) {
+                break;
             }
         }
         return false;
     }
 
-    private static void pause(long millis) {
-        if (millis <= 0) {
-            return;
-        }
+    private static void sleep(long ms) {
         try {
-            Thread.sleep(millis);
+            Thread.sleep(ms);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while waiting between embedding batches", e);
+            throw new IllegalStateException("Ingest interrupted", e);
         }
     }
 
